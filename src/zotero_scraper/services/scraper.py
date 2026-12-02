@@ -41,6 +41,7 @@ class AddonScraper:
         Returns:
             List of addon info dictionaries.
         """
+        self.github.clear_user_cache()
         # Load input configs
         plugins = self._load_input_configs()
         logger.info(f"Loaded {len(plugins)} addon configs")

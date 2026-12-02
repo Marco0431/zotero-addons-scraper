@@ -51,14 +51,11 @@ class PublisherService:
         owner = self.config.owner
         repo = self.config.repo_name
 
-        # Clean up old releases and tags
-        logger.info("Cleaning up old releases and tags...")
-        self.github.delete_old_releases(owner, repo, keep_count=2)
-        self.github.delete_old_tags(owner, repo, keep_count=2)
-
-        # Create new release
-        logger.info("Creating new release...")
-        release_id = self.github.create_release(owner, repo)
+        asset_names = tuple(path.name for path in output_files)
+        logger.info("Creating catalog draft...")
+        release_id = self.github.create_release(
+            owner, repo, draft=True, asset_names=asset_names
+        )
         if not release_id:
             logger.error("Failed to create release")
             return False
@@ -78,10 +75,17 @@ class PublisherService:
                 logger.error(f"Failed to upload release asset {path.name}")
                 success = False
 
-        if success:
-            logger.info("Published successfully")
-
-        return success
+        if not success:
+            self.github.discard_draft_release(owner, repo, release_id)
+            return False
+        if not self.github.publish_draft_release(owner, repo, release_id):
+            # A lost HTTP response can follow a successful publication. Leave it
+            # untouched and skip retention until a later, confirmed publication.
+            return False
+        self.github.delete_old_releases(owner, repo, keep_count=3)
+        self.github.delete_old_tags(owner, repo, keep_count=3)
+        logger.info("Published successfully")
+        return True
 
     def cleanup_caches(self, keep_count: int = 1) -> None:
         """Clean up old GitHub Actions caches.

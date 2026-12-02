@@ -61,6 +61,7 @@ class CacheScraper:
             List of addon info dictionaries.
         """
         self._release_existence.clear()
+        self.github.clear_user_cache()
         repos = self._load_repos_from_input()
         logger.info(f"Generating addon info for {len(repos)} repositories")
 

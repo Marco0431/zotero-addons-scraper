@@ -1,17 +1,59 @@
 """GitHub API client."""
 
+import json
 import time
+from concurrent.futures import Future
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from threading import Lock
 from typing import Any, Optional
 
 from ..config.constants import GitHubAPI
 from ..config.settings import GitHubConfig
-from ..exceptions import GitHubError
 from ..utils.logging import get_logger
 from .base import BaseHTTPClient
 
 logger = get_logger("clients.github")
+
+
+def _catalog_timestamp(tag: str) -> bool:
+    return len(tag) >= 10 and tag.isascii() and tag.isdigit()
+
+
+_CATALOG_FILES = "<!-- zotero-scraper-files: "
+
+
+def _complete_catalog(release: dict) -> bool:
+    tag = release.get("tag_name", "")
+    if (
+        not _catalog_timestamp(tag)
+        or release.get("name") != tag
+        or release.get("draft")
+        or release.get("prerelease")
+    ):
+        return False
+    lines = (release.get("body") or "").splitlines()
+    if "publish addon_infos.json" not in lines:
+        return False
+
+    # Older publications did not declare their planned files. A partial upload
+    # can look identical to an older valid schema, so preserve both.
+    marker = lines[-1]
+    if not marker.startswith(_CATALOG_FILES) or not marker.endswith(" -->"):
+        return False
+    try:
+        names = json.loads(marker.removeprefix(_CATALOG_FILES).removesuffix(" -->"))
+    except ValueError:
+        return False
+    if not isinstance(names, list) or not all(isinstance(n, str) and n for n in names):
+        return False
+    required = set(names)
+    uploaded = {
+        a.get("name")
+        for a in release.get("assets", [])
+        if a.get("state") == "uploaded" and a.get("size", 0) > 0
+    }
+    return bool(required) and required <= uploaded
 
 
 @dataclass
@@ -68,6 +110,9 @@ class GitHubClient(BaseHTTPClient):
         )
         self.config = config
         self._headers = self._build_headers()
+        self._removed_catalog_tags: dict[tuple[str, str, int], list[str]] = {}
+        self._user_lock = Lock()
+        self._user_requests: dict[str, Future[Optional[UserInfo]]] = {}
 
     def _build_headers(self) -> dict[str, str]:
         """Build request headers."""
@@ -79,6 +124,10 @@ class GitHubClient(BaseHTTPClient):
             headers["Authorization"] = f"token {self.config.token}"
         return headers
 
+    def clear_user_cache(self) -> None:
+        with self._user_lock:
+            self._user_requests.clear()
+
     def get_user(self, username: str) -> Optional[UserInfo]:
         """Get user information.
 
@@ -88,18 +137,34 @@ class GitHubClient(BaseHTTPClient):
         Returns:
             UserInfo or None if failed.
         """
-        url = GitHubAPI.user(username)
+        owner = username.casefold()
+        with self._user_lock:
+            pending = self._user_requests.get(owner)
+            if pending is None:
+                pending = Future()
+                self._user_requests[owner] = pending
+                fetch = True
+            else:
+                fetch = False
+        if not fetch:
+            return pending.result()
+        user = None
         try:
-            response = self.get(url, headers=self._headers)
+            response = self.get(GitHubAPI.user(username), headers=self._headers)
             data = response.json()
-            return UserInfo(
+            user = UserInfo(
                 name=data.get("name") or username,
                 html_url=data.get("html_url", ""),
                 avatar_url=data.get("avatar_url"),
             )
         except Exception as e:
             logger.warning(f"Failed to get user {username}: {e}")
-            return None
+        finally:
+            with self._user_lock:
+                pending.set_result(user)
+                if user is None and self._user_requests.get(owner) is pending:
+                    del self._user_requests[owner]
+        return user
 
     def get_repo(self, owner: str, repo: str) -> Optional[RepoInfo]:
         """Get repository information.
@@ -253,6 +318,9 @@ class GitHubClient(BaseHTTPClient):
         repo: str,
         tag_name: Optional[str] = None,
         target_commitish: str = "publish",
+        *,
+        draft: bool = False,
+        asset_names: tuple[str, ...] = (),
     ) -> Optional[int]:
         """Create a new release.
 
@@ -277,10 +345,15 @@ class GitHubClient(BaseHTTPClient):
                 f"![](https://img.shields.io/github/downloads/{owner}/{repo}"
                 f"/{tag}/total?label=downloads)\npublish addon_infos.json"
             ),
-            "draft": False,
+            "draft": draft,
             "prerelease": False,
             "generate_release_notes": False,
         }
+
+        if asset_names:
+            payload["body"] += (
+                f"\n{_CATALOG_FILES}{json.dumps(sorted(asset_names))} -->"
+            )
 
         try:
             response = self.post(url, headers=self._headers, json=payload)
@@ -293,6 +366,25 @@ class GitHubClient(BaseHTTPClient):
         except Exception as e:
             logger.error(f"Create release failed: {e}")
             return None
+
+    def publish_draft_release(self, owner: str, repo: str, release_id: int) -> bool:
+        url = f"{GitHubAPI.releases(owner, repo)}/{release_id}"
+        try:
+            response = self._request(
+                "PATCH", url, headers=self._headers, json={"draft": False}
+            )
+            return response.status_code == 200 and response.json().get("draft") is False
+        except Exception as exc:
+            logger.error(f"Could not publish catalog draft {release_id}: {exc}")
+            return False
+
+    def discard_draft_release(self, owner: str, repo: str, release_id: int) -> None:
+        url = f"{GitHubAPI.releases(owner, repo)}/{release_id}"
+        try:
+            if self.get(url, headers=self._headers).json().get("draft") is True:
+                self.delete(url, headers=self._headers)
+        except Exception as exc:
+            logger.warning(f"Could not discard catalog draft {release_id}: {exc}")
 
     def upload_release_asset(
         self,
@@ -390,91 +482,60 @@ class GitHubClient(BaseHTTPClient):
         except Exception:
             return False
 
-    def delete_old_releases(
-        self, owner: str, repo: str, keep_count: int = 2
-    ) -> None:
-        """Delete old releases, keeping the most recent ones.
+    def _list_for_cleanup(self, url: str) -> list[dict]:
+        entries = []
+        page = 1
+        while True:
+            response = self.get(
+                url, headers=self._headers, params={"per_page": 100, "page": page}
+            )
+            response.raise_for_status()
+            entries.extend(response.json())
+            if "next" not in response.links:
+                return entries
+            page += 1
 
-        Args:
-            owner: Repository owner.
-            repo: Repository name.
-            keep_count: Number of releases to keep.
-        """
+    def delete_old_releases(self, owner: str, repo: str, keep_count: int = 2) -> None:
+        """Remove old complete catalog releases, recording which tags are now unowned."""
+        if keep_count < 0:
+            raise ValueError("keep_count must be nonnegative")
+        removed = []
+        self._removed_catalog_tags[owner, repo, keep_count] = removed
         url = GitHubAPI.releases(owner, repo)
         try:
-            response = self.get(
-                url, headers=self._headers, params={"per_page": 100}
-            )
-            releases = response.json()
-            if len(releases) <= keep_count:
-                return
+            releases = [r for r in self._list_for_cleanup(url) if _complete_catalog(r)]
+            releases.sort(key=lambda r: int(r["tag_name"]), reverse=True)
+        except Exception as exc:
+            logger.warning(f"Could not enumerate catalog releases: {exc}")
+            return
+        for release in releases[keep_count:]:
+            tag = release["tag_name"]
+            try:
+                if (
+                    self.delete(
+                        f"{url}/{release['id']}", headers=self._headers
+                    ).status_code
+                    == 204
+                ):
+                    removed.append(tag)
+                    logger.info(f"Deleted catalog release: {tag}")
+            except Exception as exc:
+                logger.warning(f"Could not delete catalog release {tag}: {exc}")
 
-            # Sort by tag_name descending
-            releases.sort(key=lambda r: r.get("tag_name", ""), reverse=True)
-
-            for release in releases[keep_count:]:
-                release_id = release.get("id")
-                tag = release.get("tag_name")
-                if release_id:
-                    delete_url = f"{url}/{release_id}"
-                    try:
-                        resp = self.delete(delete_url, headers=self._headers)
-                        if resp.status_code == 204:
-                            logger.info(f"Deleted release: {tag}")
-                        else:
-                            logger.warning(
-                                f"Failed to delete release {tag}: {resp.text}"
-                            )
-                    except Exception as e:
-                        logger.warning(f"Failed to delete release {tag}: {e}")
-        except Exception as e:
-            logger.error(f"Delete old releases failed: {e}")
-
-    def delete_old_tags(
-        self, owner: str, repo: str, keep_count: int = 2
-    ) -> None:
-        """Delete old timestamp-based tags.
-
-        Args:
-            owner: Repository owner.
-            repo: Repository name.
-            keep_count: Number of tags to keep.
-        """
+    def delete_old_tags(self, owner: str, repo: str, keep_count: int = 2) -> None:
+        """Remove only tags whose corresponding catalog release this client just deleted."""
         url = GitHubAPI.tags(owner, repo)
-        try:
-            response = self.get(url, headers=self._headers)
-            tags = response.json()
-            if len(tags) <= keep_count:
-                return
+        for tag in self._removed_catalog_tags.pop((owner, repo, keep_count), []):
+            try:
+                if (
+                    self.delete(f"{url}/{tag}", headers=self._headers).status_code
+                    == 204
+                ):
+                    logger.info(f"Deleted catalog tag: {tag}")
+            except Exception as exc:
+                logger.warning(f"Could not delete catalog tag {tag}: {exc}")
 
-            # Sort by ref descending
-            tags.sort(key=lambda t: t.get("ref", ""), reverse=True)
-
-            for tag in tags[keep_count:]:
-                ref = tag.get("ref", "").replace("refs/tags/", "")
-                # Only delete timestamp tags (numeric, >= 10 digits)
-                if len(ref) < 10:
-                    continue
-                try:
-                    int(ref)  # Verify it's a timestamp
-                except ValueError:
-                    continue
-
-                delete_url = f"{url}/{ref}"
-                try:
-                    resp = self.delete(delete_url, headers=self._headers)
-                    if resp.status_code == 204:
-                        logger.info(f"Deleted tag: {ref}")
-                    else:
-                        logger.warning(f"Failed to delete tag {ref}: {resp.text}")
-                except Exception as e:
-                    logger.warning(f"Failed to delete tag {ref}: {e}")
-        except Exception as e:
-            logger.error(f"Delete old tags failed: {e}")
-
-    def delete_old_caches(
-        self, owner: str, repo: str, keep_count: int = 2
-    ) -> None:
+    def delete_old_caches(self, owner: str, repo: str, keep_count: int = 2) -> None:
         """Delete old action caches.
 
         Args:
