@@ -1,8 +1,10 @@
 """GitHub API client."""
 
 import time
+from concurrent.futures import Future
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from threading import Lock
 from typing import Any, Optional
 
 from ..config.constants import GitHubAPI
@@ -12,6 +14,10 @@ from ..utils.logging import get_logger
 from .base import BaseHTTPClient
 
 logger = get_logger("clients.github")
+
+
+def _catalog_timestamp(tag: str) -> bool:
+    return len(tag) >= 10 and tag.isascii() and tag.isdigit()
 
 
 @dataclass
@@ -68,6 +74,8 @@ class GitHubClient(BaseHTTPClient):
         )
         self.config = config
         self._headers = self._build_headers()
+        self._user_lock = Lock()
+        self._user_requests: dict[str, Future[Optional[UserInfo]]] = {}
 
     def _build_headers(self) -> dict[str, str]:
         """Build request headers."""
@@ -79,6 +87,10 @@ class GitHubClient(BaseHTTPClient):
             headers["Authorization"] = f"token {self.config.token}"
         return headers
 
+    def clear_user_cache(self) -> None:
+        with self._user_lock:
+            self._user_requests.clear()
+
     def get_user(self, username: str) -> Optional[UserInfo]:
         """Get user information.
 
@@ -88,18 +100,31 @@ class GitHubClient(BaseHTTPClient):
         Returns:
             UserInfo or None if failed.
         """
-        url = GitHubAPI.user(username)
+        owner = username.casefold()
+        with self._user_lock:
+            pending = self._user_requests.get(owner)
+            if pending is None:
+                pending = Future()
+                self._user_requests[owner] = pending
+                fetch = True
+            else:
+                fetch = False
+        if not fetch:
+            return pending.result()
+        user = None
         try:
-            response = self.get(url, headers=self._headers)
+            response = self.get(GitHubAPI.user(username), headers=self._headers)
             data = response.json()
-            return UserInfo(
+            user = UserInfo(
                 name=data.get("name") or username,
                 html_url=data.get("html_url", ""),
                 avatar_url=data.get("avatar_url"),
             )
         except Exception as e:
             logger.warning(f"Failed to get user {username}: {e}")
-            return None
+        finally:
+            pending.set_result(user)
+        return user
 
     def get_repo(self, owner: str, repo: str) -> Optional[RepoInfo]:
         """Get repository information.
@@ -390,6 +415,17 @@ class GitHubClient(BaseHTTPClient):
         except Exception:
             return False
 
+    def _list_for_cleanup(self, url: str) -> list[dict]:
+        entries = []
+        page = 1
+        while True:
+            response = self.get(url, headers=self._headers, params={"per_page": 100, "page": page})
+            response.raise_for_status()
+            entries.extend(response.json())
+            if "next" not in response.links:
+                return entries
+            page += 1
+
     def delete_old_releases(
         self, owner: str, repo: str, keep_count: int = 2
     ) -> None:
@@ -402,15 +438,9 @@ class GitHubClient(BaseHTTPClient):
         """
         url = GitHubAPI.releases(owner, repo)
         try:
-            response = self.get(
-                url, headers=self._headers, params={"per_page": 100}
-            )
-            releases = response.json()
-            if len(releases) <= keep_count:
-                return
-
-            # Sort by tag_name descending
-            releases.sort(key=lambda r: r.get("tag_name", ""), reverse=True)
+            releases = [r for r in self._list_for_cleanup(url)
+                        if _catalog_timestamp(r.get("tag_name", "")) and not r.get("draft")]
+            releases.sort(key=lambda r: int(r["tag_name"]), reverse=True)
 
             for release in releases[keep_count:]:
                 release_id = release.get("id")
@@ -442,24 +472,10 @@ class GitHubClient(BaseHTTPClient):
         """
         url = GitHubAPI.tags(owner, repo)
         try:
-            response = self.get(url, headers=self._headers)
-            tags = response.json()
-            if len(tags) <= keep_count:
-                return
-
-            # Sort by ref descending
-            tags.sort(key=lambda t: t.get("ref", ""), reverse=True)
-
-            for tag in tags[keep_count:]:
-                ref = tag.get("ref", "").replace("refs/tags/", "")
-                # Only delete timestamp tags (numeric, >= 10 digits)
-                if len(ref) < 10:
-                    continue
-                try:
-                    int(ref)  # Verify it's a timestamp
-                except ValueError:
-                    continue
-
+            entries = self._list_for_cleanup(f"{GitHubAPI.repo(owner, repo)}/tags")
+            tags = sorted((t["name"] for t in entries if _catalog_timestamp(t.get("name", ""))),
+                          key=int, reverse=True)
+            for ref in tags[keep_count:]:
                 delete_url = f"{url}/{ref}"
                 try:
                     resp = self.delete(delete_url, headers=self._headers)
